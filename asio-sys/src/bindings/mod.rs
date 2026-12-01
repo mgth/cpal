@@ -566,6 +566,14 @@ impl Driver {
         }
         *state = DriverState::Prepared;
 
+        // Drivers do not have to clear the double buffers they allocate, and on the first cycle
+        // after `ASIOStart` a driver may output the half the host was supposed to fill on the
+        // "previous" callback, which nobody wrote. Clear both halves of every output channel so
+        // that first period is silence rather than uninitialised memory.
+        for info in buffer_infos.iter().filter(|info| info.is_input == 0) {
+            zero_output_buffer_halves(info, buffer_size);
+        }
+
         Ok(buffer_size)
     }
 
@@ -921,6 +929,51 @@ fn asio_channel_info(channel: c_long, is_input: bool) -> Result<ai::ASIOChannelI
     unsafe {
         asio_result!(ai::ASIOGetChannelInfo(&mut channel_info))?;
         Ok(channel_info)
+    }
+}
+
+/// Size in bytes of one sample of a PCM `ASIOSampleType`, or `None` for DSD and unknown types
+/// (whose silence is not all-zero bytes).
+fn pcm_sample_bytes(sample_type: c_long) -> Option<usize> {
+    match FromPrimitive::from_i32(sample_type as i32)? {
+        AsioSampleType::ASIOSTInt16MSB | AsioSampleType::ASIOSTInt16LSB => Some(2),
+        AsioSampleType::ASIOSTInt24MSB | AsioSampleType::ASIOSTInt24LSB => Some(3),
+        AsioSampleType::ASIOSTInt32MSB
+        | AsioSampleType::ASIOSTInt32LSB
+        | AsioSampleType::ASIOSTFloat32MSB
+        | AsioSampleType::ASIOSTFloat32LSB
+        | AsioSampleType::ASIOSTInt32MSB16
+        | AsioSampleType::ASIOSTInt32MSB18
+        | AsioSampleType::ASIOSTInt32MSB20
+        | AsioSampleType::ASIOSTInt32MSB24
+        | AsioSampleType::ASIOSTInt32LSB16
+        | AsioSampleType::ASIOSTInt32LSB18
+        | AsioSampleType::ASIOSTInt32LSB20
+        | AsioSampleType::ASIOSTInt32LSB24 => Some(4),
+        AsioSampleType::ASIOSTFloat64MSB | AsioSampleType::ASIOSTFloat64LSB => Some(8),
+        _ => None,
+    }
+}
+
+/// Zero both halves of an output channel's double buffer, just after `ASIOCreateBuffers`.
+///
+/// Best effort: a channel whose sample type cannot be queried, or is not PCM, is left untouched.
+fn zero_output_buffer_halves(info: &AsioBufferInfo, buffer_size: c_long) {
+    let Ok(channel_info) = asio_channel_info(info.channel_num, false) else {
+        return;
+    };
+    let Some(sample_bytes) = pcm_sample_bytes(channel_info.type_ as c_long) else {
+        return;
+    };
+    let len = buffer_size.max(0) as usize * sample_bytes;
+    // `AsioBufferInfo` is packed: copy the pointer array out instead of referencing it.
+    let buffers = info.buffers;
+    for buffer in buffers {
+        if !buffer.is_null() {
+            // SAFETY: the driver just allocated each half for `buffer_size` samples of the
+            // channel's sample type, and it is not running, so nothing else accesses them.
+            unsafe { std::ptr::write_bytes(buffer as *mut u8, 0, len) };
+        }
     }
 }
 
