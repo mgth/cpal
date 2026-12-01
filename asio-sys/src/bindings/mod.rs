@@ -935,7 +935,7 @@ fn asio_channel_info(channel: c_long, is_input: bool) -> Result<ai::ASIOChannelI
 /// Size in bytes of one sample of a PCM `ASIOSampleType`, or `None` for DSD and unknown types
 /// (whose silence is not all-zero bytes).
 fn pcm_sample_bytes(sample_type: c_long) -> Option<usize> {
-    match FromPrimitive::from_i32(sample_type as i32)? {
+    match FromPrimitive::from_i64(sample_type.into())? {
         AsioSampleType::ASIOSTInt16MSB | AsioSampleType::ASIOSTInt16LSB => Some(2),
         AsioSampleType::ASIOSTInt24MSB | AsioSampleType::ASIOSTInt24LSB => Some(3),
         AsioSampleType::ASIOSTInt32MSB
@@ -1170,6 +1170,10 @@ extern "C" fn buffer_switch(double_buffer_index: c_long, direct_process: c_long)
 }
 
 #[test]
+#[cfg_attr(
+    asio_stub,
+    ignore = "the docs.rs stub structs do not mirror the SDK layout"
+)]
 fn check_type_sizes() {
     assert_eq!(
         std::mem::size_of::<AsioSampleRate>(),
@@ -1187,4 +1191,129 @@ fn check_type_sizes() {
         std::mem::size_of::<AsioTime>(),
         std::mem::size_of::<ai::ASIOTime>()
     );
+}
+
+/// The first output period must be silence: a driver that does not clear its buffers (JackRouter)
+/// plays a never-written half on the first cycle after `ASIOStart`. Runs against the stub
+/// bindings' mock driver: `DOCS_RS=1 cargo test -p asio-sys`.
+#[cfg(all(test, asio_stub))]
+mod first_period_tests {
+    use super::ai::mock;
+    use super::*;
+
+    const BUFFER_SIZE: i32 = 64;
+    const PCM: [AsioSampleType; 18] = [
+        AsioSampleType::ASIOSTInt16MSB,
+        AsioSampleType::ASIOSTInt24MSB,
+        AsioSampleType::ASIOSTInt32MSB,
+        AsioSampleType::ASIOSTFloat32MSB,
+        AsioSampleType::ASIOSTFloat64MSB,
+        AsioSampleType::ASIOSTInt32MSB16,
+        AsioSampleType::ASIOSTInt32MSB18,
+        AsioSampleType::ASIOSTInt32MSB20,
+        AsioSampleType::ASIOSTInt32MSB24,
+        AsioSampleType::ASIOSTInt16LSB,
+        AsioSampleType::ASIOSTInt24LSB,
+        AsioSampleType::ASIOSTInt32LSB,
+        AsioSampleType::ASIOSTFloat32LSB,
+        AsioSampleType::ASIOSTFloat64LSB,
+        AsioSampleType::ASIOSTInt32LSB16,
+        AsioSampleType::ASIOSTInt32LSB18,
+        AsioSampleType::ASIOSTInt32LSB20,
+        AsioSampleType::ASIOSTInt32LSB24,
+    ];
+    const DSD: [AsioSampleType; 3] = [
+        AsioSampleType::ASIOSTDSDInt8LSB1,
+        AsioSampleType::ASIOSTDSDInt8MSB1,
+        AsioSampleType::ASIOSTDSDInt8NER8,
+    ];
+
+    /// One prepared buffer: whether it is an input, the host's bytes of each half, and the guard
+    /// bytes after each half.
+    type Snapshot = (bool, [Vec<u8>; 2], [Vec<u8>; 2]);
+
+    /// Arms the mock with `sample_type`, prepares 3 output channels then 2 input channels (which
+    /// recreates the output buffers too), and returns a snapshot of every buffer.
+    fn prepare(sample_type: i32) -> Vec<Snapshot> {
+        {
+            let mut state = mock::lock();
+            state.armed = true;
+            state.sample_type = sample_type;
+            state.buffer_size = BUFFER_SIZE;
+        }
+        let asio = Asio::new();
+        let driver = asio.load_driver("mock").expect("mock driver loads");
+        let streams = driver
+            .prepare_output_stream(None, 3, Some(BUFFER_SIZE))
+            .expect("output stream");
+        driver
+            .prepare_input_stream(streams.output, 2, Some(BUFFER_SIZE))
+            .expect("input + output streams");
+        let snapshot = mock::lock()
+            .buffers
+            .iter()
+            .map(|b| {
+                let part = |i: usize, guard: bool| {
+                    let h = &b.halves[i];
+                    if guard {
+                        h.bytes[h.len..].to_vec()
+                    } else {
+                        h.bytes[..h.len].to_vec()
+                    }
+                };
+                (
+                    b.is_input,
+                    [part(0, false), part(1, false)],
+                    [part(0, true), part(1, true)],
+                )
+            })
+            .collect();
+        drop(driver);
+        mock::lock().armed = false;
+        snapshot
+    }
+
+    #[test]
+    fn output_halves_are_silent_before_the_first_callback() {
+        // One test: the mock driver is process-global, as an ASIO driver is.
+        for sample_type in PCM {
+            let name = format!("{sample_type:?}");
+            let sample_type = sample_type as i32;
+            let buffers = prepare(sample_type);
+            assert_eq!(buffers.len(), 5, "{name}");
+            for (is_input, halves, guards) in buffers {
+                for (half, guard) in halves.iter().zip(&guards) {
+                    assert_eq!(
+                        half.len(),
+                        BUFFER_SIZE as usize * mock::sample_bytes(sample_type),
+                        "{name}"
+                    );
+                    if is_input {
+                        assert!(
+                            half.iter().all(|&b| b == mock::FILL),
+                            "{name}: input touched"
+                        );
+                    } else {
+                        assert!(
+                            half.iter().all(|&b| b == 0),
+                            "{name}: output half not cleared"
+                        );
+                    }
+                    assert!(
+                        guard.iter().all(|&b| b == mock::FILL),
+                        "{name}: cleared past the half"
+                    );
+                }
+            }
+        }
+        // DSD silence is not all-zero bytes: leave those buffers to the driver.
+        for sample_type in DSD {
+            let name = format!("{sample_type:?}");
+            for (_, halves, _) in prepare(sample_type as i32) {
+                for half in &halves {
+                    assert!(half.iter().all(|&b| b == mock::FILL), "{name}");
+                }
+            }
+        }
+    }
 }

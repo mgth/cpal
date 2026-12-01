@@ -41,11 +41,14 @@ fn is_msvc() -> bool {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(asio, asio_stub)");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     // When building on docs.rs, skip the actual build and generate stub bindings
     if std::env::var("DOCS_RS").is_ok() {
         println!("cargo:warning=Building for docs.rs - generating stub bindings");
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("bad path"));
         create_stub_bindings(&out_dir);
+        println!("cargo:rustc-cfg=asio_stub");
         return;
     }
 

@@ -115,7 +115,59 @@ impl std::ops::BitOr for AsioTimeInfoFlags {
 #[derive(Debug, Copy, Clone)]
 pub struct ASIOTimeCodeFlags(pub u32);
 
-// Stub functions (will never be called on docs.rs)
+/// A mock driver behind the stub functions, for tests that run without the ASIO SDK or a sound
+/// device. Disarmed (the default) the stubs behave as before: no driver loads, every call is a
+/// no-op. Armed, `load_asio_driver` succeeds, `ASIOGetChannelInfo` reports `sample_type` and
+/// `ASIOCreateBuffers` hands out halves prefilled with `FILL`, each followed by `GUARD` bytes of
+/// `FILL`, as a driver that does not clear its buffers would.
+pub mod mock {
+    use std::sync::Mutex;
+
+    pub const FILL: u8 = 0xA5;
+    pub const GUARD: usize = 16;
+
+    pub struct Half {
+        /// Bytes the host owns (`buffer_size` samples), followed by `GUARD` guard bytes.
+        pub bytes: Box<[u8]>,
+        pub len: usize,
+    }
+
+    pub struct Buffer {
+        pub is_input: bool,
+        pub halves: [Half; 2],
+    }
+
+    pub struct State {
+        pub armed: bool,
+        pub sample_type: i32,
+        pub buffer_size: i32,
+        pub buffers: Vec<Buffer>,
+    }
+
+    pub static STATE: Mutex<State> = Mutex::new(State {
+        armed: false,
+        sample_type: 0,
+        buffer_size: 0,
+        buffers: Vec::new(),
+    });
+
+    /// Bytes per sample the mock allocates for `sample_type` (DSD: one byte per sample).
+    pub fn sample_bytes(sample_type: i32) -> usize {
+        match sample_type {
+            0 | 16 => 2,
+            1 | 17 => 3,
+            4 | 20 => 8,
+            32 | 33 | 40 => 1,
+            _ => 4,
+        }
+    }
+
+    pub fn lock() -> std::sync::MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// Stub functions (never called on docs.rs; tests drive them through `mock`)
 #[no_mangle]
 pub unsafe extern "C" fn ASIOInit(_info: *mut ASIODriverInfo) -> ASIOError {
     0
@@ -137,29 +189,62 @@ pub unsafe extern "C" fn ASIOGetChannels(_ins: *mut c_long, _outs: *mut c_long) 
     0
 }
 #[no_mangle]
-pub unsafe extern "C" fn ASIOGetChannelInfo(_info: *mut ASIOChannelInfo) -> ASIOError {
+pub unsafe extern "C" fn ASIOGetChannelInfo(info: *mut ASIOChannelInfo) -> ASIOError {
+    let state = mock::lock();
+    if state.armed {
+        (*info).type_ = state.sample_type;
+    }
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn ASIOCreateBuffers(
-    _infos: *mut ASIOBufferInfo,
-    _num: c_long,
-    _size: c_long,
+    infos: *mut ASIOBufferInfo,
+    num: c_long,
+    size: c_long,
     _callbacks: *mut ASIOCallbacks,
 ) -> ASIOError {
+    let mut state = mock::lock();
+    if !state.armed {
+        return 0;
+    }
+    state.buffers.clear();
+    let len = size as usize * mock::sample_bytes(state.sample_type);
+    for i in 0..num as usize {
+        let info = &mut *infos.add(i);
+        let half = || mock::Half {
+            bytes: vec![mock::FILL; len + mock::GUARD].into_boxed_slice(),
+            len,
+        };
+        let mut buffer = mock::Buffer {
+            is_input: info.isInput != 0,
+            halves: [half(), half()],
+        };
+        for (h, ptr) in buffer.halves.iter_mut().zip(info.buffers.iter_mut()) {
+            *ptr = h.bytes.as_mut_ptr() as *mut c_void;
+        }
+        state.buffers.push(buffer);
+    }
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn ASIODisposeBuffers() -> ASIOError {
+    mock::lock().buffers.clear();
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn ASIOGetBufferSize(
-    _min: *mut c_long,
-    _max: *mut c_long,
-    _pref: *mut c_long,
-    _gran: *mut c_long,
+    min: *mut c_long,
+    max: *mut c_long,
+    pref: *mut c_long,
+    gran: *mut c_long,
 ) -> ASIOError {
+    let state = mock::lock();
+    if state.armed {
+        *min = state.buffer_size as c_long;
+        *max = state.buffer_size as c_long;
+        *pref = state.buffer_size as c_long;
+        *gran = 0;
+    }
     0
 }
 #[no_mangle]
@@ -180,7 +265,7 @@ pub unsafe extern "C" fn get_driver_names(_names: *mut *mut c_char, _max: c_long
 }
 #[no_mangle]
 pub unsafe extern "C" fn load_asio_driver(_name: *mut c_char) -> bool {
-    false
+    mock::lock().armed
 }
 #[no_mangle]
 pub unsafe extern "C" fn remove_current_driver() {}
