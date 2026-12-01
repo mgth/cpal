@@ -169,7 +169,11 @@ pub mod mock {
 
 // Stub functions (never called on docs.rs; tests drive them through `mock`)
 #[no_mangle]
-pub unsafe extern "C" fn ASIOInit(_info: *mut ASIODriverInfo) -> ASIOError {
+pub unsafe extern "C" fn ASIOInit(info: *mut ASIODriverInfo) -> ASIOError {
+    // A driver fills this in on success, and `load_driver` reads it back.
+    if !info.is_null() {
+        info.write(std::mem::zeroed());
+    }
     0
 }
 #[no_mangle]
@@ -207,22 +211,30 @@ pub unsafe extern "C" fn ASIOCreateBuffers(
     if !state.armed {
         return 0;
     }
-    state.buffers.clear();
     let len = size as usize * mock::sample_bytes(state.sample_type);
-    for i in 0..num as usize {
-        let info = &mut *infos.add(i);
-        let half = || mock::Half {
-            bytes: vec![mock::FILL; len + mock::GUARD].into_boxed_slice(),
-            len,
-        };
-        let mut buffer = mock::Buffer {
-            is_input: info.isInput != 0,
-            halves: [half(), half()],
-        };
-        for (h, ptr) in buffer.halves.iter_mut().zip(info.buffers.iter_mut()) {
-            *ptr = h.bytes.as_mut_ptr() as *mut c_void;
-        }
-        state.buffers.push(buffer);
+    let half = || mock::Half {
+        bytes: vec![mock::FILL; len + mock::GUARD].into_boxed_slice(),
+        len,
+    };
+    // The caller's descriptors may be only 4-byte aligned (asio-sys packs them): go through raw
+    // field pointers and unaligned accesses, never a reference to a descriptor.
+    state.buffers = (0..num as usize)
+        .map(|i| {
+            let info = infos.add(i);
+            mock::Buffer {
+                is_input: std::ptr::addr_of!((*info).isInput).read_unaligned() != 0,
+                halves: [half(), half()],
+            }
+        })
+        .collect();
+    // Export the pointers only once every owner is in its final place, so none moves after.
+    for (i, buffer) in state.buffers.iter_mut().enumerate() {
+        let [h0, h1] = &mut buffer.halves;
+        let ptrs = [
+            h0.bytes.as_mut_ptr() as *mut c_void,
+            h1.bytes.as_mut_ptr() as *mut c_void,
+        ];
+        std::ptr::addr_of_mut!((*infos.add(i)).buffers).write_unaligned(ptrs);
     }
     0
 }
