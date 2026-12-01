@@ -23,12 +23,15 @@ fn host_os_is_windows() -> bool {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(asio, asio_stub)");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     // ASIO is Windows-only. Skip build on non-Windows platforms and on docs.rs.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("DOCS_RS").is_ok()
     {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("bad path"));
         create_stub_bindings(&out_dir);
+        println!("cargo:rustc-cfg=asio_stub");
         return;
     }
 
