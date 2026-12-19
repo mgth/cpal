@@ -1207,6 +1207,12 @@ extern "C" fn asio_message(
                 | Some(AsioMessageSelectors::kAsioResyncRequest)
                 | Some(AsioMessageSelectors::kAsioLatenciesChanged)
                 | Some(AsioMessageSelectors::kAsioSupportsTimeInfo) => true as c_long,
+                // Declined whatever a host answers: buffers are allocated once, in
+                // `create_buffers`, and a host that accepts the change keeps writing the old
+                // halves with the new size (past their end when it grows). A driver that is
+                // refused this selector asks for `kAsioResetRequest` instead, which tears the
+                // stream down and allocates (and clears) new buffers.
+                Some(AsioMessageSelectors::kAsioBufferSizeChange) => false as c_long,
                 _ => dispatch_event(AsioDriverEvent::Message {
                     selector: AsioMessageSelectors::kAsioSelectorSupported,
                     value,
@@ -1255,6 +1261,18 @@ extern "C" fn asio_message(
             // supported. For compatibility with ASIO 1.0 drivers the host application should
             // always support the "old" bufferSwitch method, too, which we do.
             true as c_long
+        }
+
+        Some(AsioMessageSelectors::kAsioBufferSizeChange) => {
+            // Declined when asked (above), and refused here from a driver that sends it anyway:
+            // a host must not see it (see the query). Answering 0 tells the driver the size was
+            // not taken; the host is told to reset, which builds new buffers of the size the
+            // driver now reports, for a driver that would not ask for the reset itself.
+            dispatch_event(AsioDriverEvent::Message {
+                selector: AsioMessageSelectors::kAsioResetRequest,
+                value: 0,
+            });
+            false as c_long
         }
 
         // For all other selectors, delegate to registered callbacks.
@@ -1368,6 +1386,63 @@ fn check_type_sizes() {
         std::mem::size_of::<AsioTime>(),
         std::mem::size_of::<ai::ASIOTime>()
     );
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    /// A driver asking whether the host takes `kAsioBufferSizeChange` is told no, even when a
+    /// registered host callback would accept it; one that sends the change anyway is refused,
+    /// and the host is asked to reset instead of seeing the change.
+    #[test]
+    fn buffer_size_change_is_declined() {
+        // Far from both ends: `add_event_callback` numbers the next callback after the last.
+        let id = DriverEventCallbackId(usize::MAX / 2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        DRIVER_EVENT_CALLBACKS.lock().unwrap().push((
+            id,
+            DriverEventCallback(Arc::new(move |event| {
+                if let AsioDriverEvent::Message { selector, value } = event {
+                    record.lock().unwrap().push((selector as c_long, value));
+                }
+                true
+            })),
+        ));
+        let message = |selector: AsioMessageSelectors, value: c_long| {
+            asio_message(
+                selector as c_long,
+                value,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let supported = AsioMessageSelectors::kAsioSelectorSupported;
+        let buffer_size_change = AsioMessageSelectors::kAsioBufferSizeChange;
+        let asked = message(supported, buffer_size_change as c_long);
+        let overload = message(supported, AsioMessageSelectors::kAsioOverload as c_long);
+        let sent = message(buffer_size_change, 4096);
+        DRIVER_EVENT_CALLBACKS
+            .lock()
+            .unwrap()
+            .retain(|&(other, _)| other != id);
+        assert_eq!(asked, 0);
+        // Other host-delegated selectors still reach the callbacks.
+        assert_eq!(overload, 1);
+        assert_eq!(sent, 0);
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|&(selector, _)| selector == buffer_size_change as c_long),
+            "the host saw the buffer size change: {seen:?}"
+        );
+        assert!(
+            seen.contains(&(AsioMessageSelectors::kAsioResetRequest as c_long, 0)),
+            "the host was not asked to reset: {seen:?}"
+        );
+    }
 }
 
 /// The first output period must be silence: a driver that does not clear its buffers (JackRouter)
