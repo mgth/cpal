@@ -1219,6 +1219,10 @@ extern "C" fn asio_message(
                 // refused this selector asks for `kAsioResetRequest` instead, which tears the
                 // stream down and allocates (and clears) new buffers.
                 Some(AsioMessageSelectors::kAsioBufferSizeChange) => false as c_long,
+                // Declined, so a driver does not send it: it would come on every late cycle,
+                // when the audio thread is already behind, and dispatching it locks the callback
+                // list and allocates. A driver that sends it anyway is answered below.
+                Some(AsioMessageSelectors::kAsioOverload) => false as c_long,
                 _ => dispatch_event(AsioDriverEvent::Message {
                     selector: AsioMessageSelectors::kAsioSelectorSupported,
                     value,
@@ -1280,6 +1284,10 @@ extern "C" fn asio_message(
             });
             false as c_long
         }
+
+        // Declined when asked (above): not passed on, which would lock and allocate on the
+        // driver's thread while it is overloaded.
+        Some(AsioMessageSelectors::kAsioOverload) => false as c_long,
 
         // For all other selectors, delegate to registered callbacks.
         Some(other) => dispatch_event(AsioDriverEvent::Message {
@@ -1437,17 +1445,32 @@ mod selector_tests {
         let supported = AsioMessageSelectors::kAsioSelectorSupported;
         let buffer_size_change = AsioMessageSelectors::kAsioBufferSizeChange;
         let asked = message(supported, buffer_size_change as c_long);
-        let overload = message(supported, AsioMessageSelectors::kAsioOverload as c_long);
+        let overload = AsioMessageSelectors::kAsioOverload;
+        let overload_asked = message(supported, overload as c_long);
+        let overload_sent = message(overload, 0);
+        let monitor = message(
+            supported,
+            AsioMessageSelectors::kAsioSupportsInputMonitor as c_long,
+        );
         let sent = message(buffer_size_change, 4096);
         DRIVER_EVENT_CALLBACKS
             .lock()
             .unwrap()
             .retain(|&(other, _)| other != id);
         assert_eq!(asked, 0);
+        assert_eq!(overload_asked, 0);
+        assert_eq!(overload_sent, 0);
         // Other host-delegated selectors still reach the callbacks.
-        assert_eq!(overload, 1);
+        assert_eq!(monitor, 1);
         assert_eq!(sent, 0);
         let seen = seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|&(selector, value)| selector == overload as c_long
+                    || (selector == supported as c_long && value == overload as c_long)),
+            "the host saw the overload: {seen:?}"
+        );
         assert!(
             !seen
                 .iter()
