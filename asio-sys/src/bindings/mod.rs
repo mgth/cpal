@@ -11,7 +11,7 @@ use std::{
     os::raw::{c_char, c_double, c_void},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, Weak,
     },
     time::Duration,
@@ -366,8 +366,12 @@ pub struct BufferCallbackId(usize);
 /// parameters.
 static BUFFER_CALLBACK: Mutex<Vec<(BufferCallbackId, BufferCallback)>> = Mutex::new(Vec::new());
 
-/// Used to identify when to clear buffers.
+/// Used to identify when to clear buffers: it alternates once per buffer switch.
 static CALLBACK_FLAG: AtomicU32 = AtomicU32::new(0);
+
+/// The buffer index of the last buffer switch, `-1` before the first one after
+/// `ASIOCreateBuffers`.
+static LAST_BUFFER_INDEX: AtomicI64 = AtomicI64::new(-1);
 
 /// Indicates that ASIOOutputReady should be called
 static CALL_OUTPUT_READY: AtomicBool = AtomicBool::new(false);
@@ -726,6 +730,8 @@ impl Driver {
             ))?;
         }
         *state = DriverState::Prepared;
+        // New buffers: the first switch on them is no repeat of the old ones' last.
+        LAST_BUFFER_INDEX.store(-1, Ordering::Relaxed);
 
         // Drivers do not have to clear the double buffers they allocate, and on the first cycle
         // after `ASIOStart` a driver may output the half the host was supposed to fill on the
@@ -1299,8 +1305,18 @@ extern "C" fn buffer_switch_time_info(
     // This lock is probably unavoidable, but locks in the audio stream are not great.
     let mut bcs = BUFFER_CALLBACK.lock().unwrap();
     let asio_time: &mut AsioTime = unsafe { &mut *(time as *mut AsioTime) };
-    // Alternates: 0, 1, 0, 1, ...
-    let callback_flag = CALLBACK_FLAG.fetch_xor(1, Ordering::Relaxed);
+    // Alternates: 0, 1, 0, 1, ... once per buffer switch. Some drivers (Focusrite USB ASIO,
+    // ReaRoute) call back more than once for the same half; a repeat gets the flag of the call
+    // before it. Toggling on every call would hand the calls cpal plays (it skips the repeats)
+    // one and the same flag, so cpal would stop clearing the halves and add every period onto
+    // the one played there before.
+    let repeat = LAST_BUFFER_INDEX.swap(double_buffer_index as i64, Ordering::Relaxed)
+        == double_buffer_index as i64;
+    let callback_flag = if repeat {
+        CALLBACK_FLAG.load(Ordering::Relaxed) ^ 1
+    } else {
+        CALLBACK_FLAG.fetch_xor(1, Ordering::Relaxed)
+    };
 
     let callback_info = CallbackInfo {
         buffer_index: double_buffer_index,
@@ -1445,6 +1461,65 @@ mod selector_tests {
     }
 }
 
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    /// A driver that calls back twice for each half (Focusrite USB ASIO, ReaRoute) must still
+    /// get each half cleared before it is refilled. The callback below is cpal 0.18's output
+    /// logic: skip a repeated index, clear the half when the flag differs from the last one
+    /// seen, then add the period's samples.
+    #[test]
+    fn repeated_buffer_index_keeps_the_flag() {
+        const PERIOD: f32 = 0.25;
+        let id = BufferCallbackId(usize::MAX / 2);
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&played);
+        let mut halves = [[f32::NAN; 4]; 2];
+        let mut last_index = -1;
+        let mut current_flag = u32::MAX;
+        let callback = move |info: &CallbackInfo| {
+            if info.buffer_index == last_index {
+                return;
+            }
+            last_index = info.buffer_index;
+            let half = &mut halves[info.buffer_index as usize];
+            if current_flag != info.callback_flag {
+                current_flag = info.callback_flag;
+                half.fill(0.0);
+            }
+            for sample in half.iter_mut() {
+                *sample += PERIOD;
+            }
+            record.lock().unwrap().push(*half);
+        };
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_BUFFER_INDEX.store(-1, Ordering::Relaxed);
+        BUFFER_CALLBACK
+            .lock()
+            .unwrap()
+            .push((id, BufferCallback(Box::new(callback))));
+        for index in [0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1] {
+            let mut time: AsioTime = unsafe { std::mem::zeroed() };
+            buffer_switch_time_info(&mut time as *mut AsioTime as *mut ai::ASIOTime, index, 0);
+        }
+        BUFFER_CALLBACK
+            .lock()
+            .unwrap()
+            .retain(|(other, _)| *other != id);
+        let played = played.lock().unwrap();
+        assert_eq!(played.len(), 8);
+        assert!(
+            played.iter().all(|half| half.iter().all(|&s| s == PERIOD)),
+            "a half was not cleared before it was refilled: {played:?}"
+        );
+    }
+}
+
+/// Serialises the tests that switch buffers or create them: both touch `LAST_BUFFER_INDEX`.
+#[cfg(test)]
+static SERIAL: Mutex<()> = Mutex::new(());
+
 /// The first output period must be silence: a driver that does not clear its buffers (JackRouter)
 /// plays a never-written half on the first cycle after `ASIOStart`. Runs against the stub
 /// bindings' mock driver: `DOCS_RS=1 cargo test -p asio-sys`.
@@ -1527,6 +1602,7 @@ mod first_period_tests {
 
     #[test]
     fn output_halves_are_silent_before_the_first_callback() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // One test: the mock driver is process-global, as an ASIO driver is.
         for sample_type in PCM {
             let name = format!("{sample_type:?}");
